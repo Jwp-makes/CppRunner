@@ -1,6 +1,7 @@
 package com.example.cpprunner
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -13,84 +14,212 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-private const val DEFAULT_CODE = """#include <bits/stdc++.h>
-using namespace std;
-
-int main() {
-    int n;
-    cin >> n;
-    cout << "Hello, C++! n = " << n << "\n";
-}
-"""
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("cpp", Context.MODE_PRIVATE)
-        // Swap to OnDeviceBackend(applicationInfo.nativeLibraryDir, File(filesDir, "work")) once you bundle clang.
+        val store = FileStore(File(filesDir, "files"))
+        // Migrate the single buffer from the previous version into main.cpp.
+        prefs.getString("code", null)?.let { old ->
+            if (store.list() == listOf("main.cpp") && store.read("main.cpp") == DEFAULT_CODE) store.write("main.cpp", old)
+            prefs.edit().remove("code").apply()
+        }
         val backend: CompilerBackend = Judge0Backend()
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                Surface(Modifier.fillMaxSize()) {
-                    App(
-                        initialCode = prefs.getString("code", DEFAULT_CODE)!!,
-                        initialStdin = prefs.getString("stdin", "5")!!,
-                        onSave = { c, i -> prefs.edit().putString("code", c).putString("stdin", i).apply() },
-                        backend = backend,
-                    )
-                }
+                Surface(Modifier.fillMaxSize()) { App(store, prefs, backend) }
             }
         }
     }
 }
 
+sealed interface Dlg {
+    data object New : Dlg
+    data class Rename(val name: String) : Dlg
+    data class Delete(val name: String) : Dlg
+}
+
+private fun normalize(text: String): String {
+    val t = text.trim()
+    return if ('.' in t) t else "$t.cpp"
+}
+
 @Composable
-fun App(initialCode: String, initialStdin: String, onSave: (String, String) -> Unit, backend: CompilerBackend) {
-    var code by rememberSaveable { mutableStateOf(initialCode) }
-    var stdin by rememberSaveable { mutableStateOf(initialStdin) }
+fun NameDialog(
+    title: String,
+    initial: String,
+    existing: Set<String>,
+    onDismiss: () -> Unit,
+    onOk: (String) -> Unit,
+) {
+    var text by remember { mutableStateOf(initial) }
+    val name = normalize(text)
+    val error: String? = when {
+        text.isBlank() -> ""
+        !Regex("[A-Za-z0-9_][A-Za-z0-9_.-]*").matches(name) -> "Use letters, digits, _ - ."
+        name in existing && name != initial -> "A file with that name exists"
+        else -> null
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column {
+                OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true, label = { Text("name (.cpp added if no extension)") })
+                if (!error.isNullOrEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = { TextButton(enabled = error == null, onClick = { onOk(name) }) { Text("OK") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+fun App(store: FileStore, prefs: SharedPreferences, backend: CompilerBackend) {
+    var files by remember { mutableStateOf(store.list()) }
+    var current by remember { mutableStateOf(prefs.getString("current", null)?.takeIf { it in files } ?: files.first()) }
+    var code by remember { mutableStateOf(store.read(current)) }
+    var stdin by remember { mutableStateOf(prefs.getString("stdin", "5") ?: "") }
     var output by rememberSaveable { mutableStateOf("Press Run to compile and execute.") }
     var running by remember { mutableStateOf(false) }
+    var dlg by remember { mutableStateOf<Dlg?>(null) }
+    val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val highlighter = remember { CppHighlighter() }
     val mono = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = Color(0xFFE6E6E6))
 
-    LaunchedEffect(code, stdin) { onSave(code, stdin) }
+    fun open(name: String) {
+        current = name
+        code = store.read(name)
+        prefs.edit().putString("current", name).apply()
+    }
 
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text("main.cpp", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-            Button(enabled = !running, onClick = {
-                running = true; output = "Compiling…"
-                scope.launch {
-                    output = withContext(Dispatchers.IO) { backend.run(code, stdin).render() }
-                    running = false
+    ModalNavigationDrawer(
+        drawerState = drawer,
+        drawerContent = {
+            ModalDrawerSheet {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(12.dp)) {
+                    Text("Files", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(4.dp))
+                    Button(onClick = { dlg = Dlg.New }, modifier = Modifier.fillMaxWidth()) { Text("+ New file") }
+                    Spacer(Modifier.height(8.dp))
+                    files.forEach { name ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = { open(name); scope.launch { drawer.close() } },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    name,
+                                    fontWeight = if (name == current) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            TextButton(onClick = { dlg = Dlg.Rename(name) }) { Text("✎") }
+                            TextButton(enabled = files.size > 1, onClick = { dlg = Dlg.Delete(name) }) { Text("✕") }
+                        }
+                    }
                 }
-            }) { Text(if (running) "Running…" else "▶ Run") }
-        }
-        Box(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Color(0xFF1B1B1F)).padding(8.dp)) {
-            BasicTextField(
-                value = code, onValueChange = { code = it }, textStyle = mono,
-                cursorBrush = SolidColor(Color.White),
-                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+            }
+        },
+    ) {
+        Column(
+            Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { scope.launch { drawer.open() } }) { Text("☰ Files") }
+                Text(current, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Button(enabled = !running, onClick = {
+                    running = true
+                    output = "Compiling…"
+                    val src = code
+                    val cur = current
+                    val input = stdin
+                    scope.launch {
+                        output = withContext(Dispatchers.IO) {
+                            backend.run(Includes.expand(src, store, mutableSetOf(cur)), input).render()
+                        }
+                        running = false
+                    }
+                }) { Text(if (running) "Running…" else "▶ Run") }
+            }
+            Box(
+                Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF1B1B1F)).padding(8.dp),
+            ) {
+                BasicTextField(
+                    value = code,
+                    onValueChange = { code = it; store.write(current, it) },
+                    textStyle = mono,
+                    cursorBrush = SolidColor(Color.White),
+                    visualTransformation = highlighter,
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                )
+            }
+            OutlinedTextField(
+                value = stdin,
+                onValueChange = { stdin = it; prefs.edit().putString("stdin", it).apply() },
+                label = { Text("stdin") },
+                textStyle = mono,
+                modifier = Modifier.fillMaxWidth().heightIn(max = 90.dp),
             )
+            Box(
+                Modifier.weight(0.8f).fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF111114)).padding(8.dp),
+            ) {
+                Text(output, style = mono, modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
+            }
         }
-        OutlinedTextField(
-            value = stdin, onValueChange = { stdin = it }, label = { Text("stdin") },
-            textStyle = mono, modifier = Modifier.fillMaxWidth().heightIn(max = 90.dp),
+    }
+
+    when (val d = dlg) {
+        null -> {}
+        Dlg.New -> NameDialog("New file", "", files.toSet(), { dlg = null }) { name ->
+            store.write(name, templateFor(name))
+            files = store.list()
+            open(name)
+            dlg = null
+            scope.launch { drawer.close() }
+        }
+        is Dlg.Rename -> NameDialog("Rename file", d.name, files.toSet(), { dlg = null }) { name ->
+            if (name != d.name) {
+                store.rename(d.name, name)
+                files = store.list()
+                if (current == d.name) {
+                    current = name
+                    prefs.edit().putString("current", name).apply()
+                }
+            }
+            dlg = null
+        }
+        is Dlg.Delete -> AlertDialog(
+            onDismissRequest = { dlg = null },
+            title = { Text("Delete ${d.name}?") },
+            text = { Text("This can't be undone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    store.delete(d.name)
+                    files = store.list()
+                    if (current == d.name) open(files.first())
+                    dlg = null
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { dlg = null }) { Text("Cancel") } },
         )
-        Box(Modifier.weight(0.8f).fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Color(0xFF111114)).padding(8.dp)) {
-            Text(output, style = mono, modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
-        }
     }
 }
