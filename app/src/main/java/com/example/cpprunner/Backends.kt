@@ -35,16 +35,22 @@ class Judge0Backend(
     private val flags: String = "-std=c++17 -O2",
 ) : CompilerBackend {
 
+    private fun enc(t: String): String =
+        java.util.Base64.getEncoder().encodeToString(t.toByteArray(Charsets.UTF_8))
+
+    private fun dec(t: String): String =
+        String(java.util.Base64.getMimeDecoder().decode(t), Charsets.UTF_8)
+
     override fun run(source: String, stdin: String): RunResult = try {
         val body = JSONObject()
             .put("language_id", 54)
-            .put("source_code", source)
-            .put("stdin", stdin)
+            .put("source_code", enc(source))
+            .put("stdin", enc(stdin))
             .put("compiler_options", flags)
             .put("cpu_time_limit", 5)
             .toString()
 
-        val conn = (URL("$baseUrl/submissions?base64_encoded=false&wait=true").openConnection() as HttpURLConnection).apply {
+        val conn = (URL("$baseUrl/submissions?base64_encoded=true&wait=true").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 15000
@@ -56,7 +62,7 @@ class Judge0Backend(
         if (conn.responseCode >= 400) RunResult("HTTP ${conn.responseCode}", stderr = text)
         else {
             val j = JSONObject(text)
-            fun s(k: String) = if (j.isNull(k)) "" else j.getString(k)
+            fun s(k: String) = if (j.isNull(k)) "" else dec(j.getString(k))
             RunResult(
                 status = j.optJSONObject("status")?.optString("description") ?: "Unknown",
                 stdout = s("stdout"), stderr = s("stderr"), compileOutput = s("compile_output"),
